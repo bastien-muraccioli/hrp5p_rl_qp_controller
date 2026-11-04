@@ -256,7 +256,8 @@ void HRP5pRLQPController::initializeRLObservation()
 {
 
   // Observation
-  auto & robot = robots()[0];
+  // auto & robot = robots()[0];
+  auto & robot = realRobot(robots()[0].name());
   auto & real_robot = realRobot(robots()[0].name());
 
   // ---------------- Joint positions and velocities ---------------------------------------
@@ -386,7 +387,6 @@ void HRP5pRLQPController::addLog()
   logger().addLogEntry("HRP5pRLQPController_kp_current", [this]() { return kp; });
   logger().addLogEntry("HRP5pRLQPController_kd_current", [this]() { return kd; });
   logger().addLogEntry("HRP5pRLQPController_pd_gains_ratio", [this]() { return pdGainsRatio_; });
-  logger().addLogEntry("HRP5pRLQPController_isTorqueControl", [this]() { return isTorqueControl_; });
 
   // RL variables
   logger().addLogEntry("HRP5pRLQPController_RL_q", [this]() { return q_rl; });
@@ -663,8 +663,8 @@ bool HRP5pRLQPController::manageModeSwitching()
   {
     solver().setNyquistFraction(nyquistFraction_);
     solver().setOpenLoopRealFBlowPassFilterActive(openLoopRealFBlowPassFilterActive);
-    solver().setLv(lv);
-    solver().setLp(lp);
+    solver().setLv(1 - exp(-2 * M_PI * lv * timeStep));
+    solver().setLp(1 - exp(-2 * M_PI * lp * timeStep));
     return mc_control::fsm::Controller::run(mc_solver::FeedbackType::OpenLoopWithRealFloatingBase);
   }
   else

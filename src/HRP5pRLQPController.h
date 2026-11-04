@@ -114,8 +114,8 @@ private:
   // Must be tuned depending on the robot.
   double zeta_jointLimit_ = 1.2;
   double lambda_jointLimit_ = 90.0; // Same gain for joint position limits and velocity limits.
-  double zeta_selfCollision_ = 1.1;
-  double lambda_selfCollision_ = 5.0;
+  double zeta_selfCollision_ = 1.2;
+  double lambda_selfCollision_ = 200.0;
 
   // Gains
   double pdGainsRatio_ = 1.0;
@@ -145,8 +145,8 @@ private:
   double nyquistFraction_ = 0.3;
   bool openLoopRealFBlowPassFilterActive = true;
 
-  double lp = 50.0; // Position gain for low pass filter on the real robot joint position
-  double lv = 20.0; // Velocity gain for low pass filter on the real robot joint velocity
+  double lp = 0.0; // Position gain for low pass filter on the real robot joint position
+  double lv = 0.0; // Velocity gain for low pass filter on the real robot joint velocity
 
   bool useRealRobotStateForRLObservation_ = true;
 

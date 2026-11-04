@@ -46,7 +46,7 @@ ObserverPipelines:
       required: true
       update: true
       leggedOdometry:
-        odometryType: 6D
+        odometryType: Flat # 6D
       filterGains:
         initAlpha: 4
         initRho: 2
