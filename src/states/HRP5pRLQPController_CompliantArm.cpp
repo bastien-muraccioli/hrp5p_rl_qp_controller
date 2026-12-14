@@ -7,6 +7,7 @@ void HRP5pRLQPController_CompliantArm::configure(const mc_rtc::Configuration & c
 void HRP5pRLQPController_CompliantArm::start(mc_control::fsm::Controller & ctl_)
 {
   auto & ctl = static_cast<HRP5pRLQPController &>(ctl_);
+  ctl.useTorqueJointTask(false);
   ctl.activateQPControl(true);
   ctl.activateTorqueControl(false);
   ctl.activateContactConstraints(true);

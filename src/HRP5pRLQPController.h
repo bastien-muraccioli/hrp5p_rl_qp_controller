@@ -1,6 +1,7 @@
 #pragma once
 
 #include <mc_control/fsm/Controller.h>
+#include <mc_rtc/Configuration.h>
 #include <mc_tasks/CompliantPostureTask.h>
 #include <mc_tasks/TorqueJointTask.h>
 #include <mc_tasks/TorqueTask.h>
@@ -72,6 +73,102 @@ struct HRP5pRLQPController_DLLAPI HRP5pRLQPController : public mc_control::fsm::
   Eigen::VectorXd kd; // Gains set to the robot/simulator = pd_gains_ratio * kd_base
 
   void setHighPDGains(bool high);
+
+  /**
+   * @brief Put the TorqueJointTask in the solver (true) or take it out (false), no-op if it already is.
+   *
+   * The states that use the task call useTorqueJointTask(true) in start() and do NOT remove it in teardown(); the
+   * states that do not use it call useTorqueJointTask(false) in start(). A transition between two torque task states
+   * then keeps the task in the TVM problem: removing and re-adding it (teardown + start in the same iteration) leaves
+   * the problem with the tau bounds no longer enforced (floating base torque != 0, torque derivative bounds violated by
+   * thousands of Nm/s, see QPConstraint_dynamics_*), which made every RLPos -> RLPos variant switch diverge.
+   */
+  void useTorqueJointTask(bool use);
+
+  /** @brief Low-pass filter of the integrated QP state (OpenLoopWithRealFloatingBase), "FB filter" in the GUI */
+  bool stateFilter() const noexcept
+  {
+    return openLoopRealFBlowPassFilterActive;
+  }
+  void setStateFilter(bool active)
+  {
+    openLoopRealFBlowPassFilterActive = active;
+  }
+  double nyquistFraction() const noexcept
+  {
+    return nyquistFraction_;
+  }
+  void setNyquistFraction(double f)
+  {
+    nyquistFraction_ = f;
+  }
+
+  /**
+   * @brief Per-foot contact estimate from the external joint torques of each leg (ported from g1_rl_qp_controller).
+   *
+   * Wrench exerted by the ground on each foot from the external joint torques of its leg (tau_ext = J^T f):
+   *   f = (J J^T + lambda^2 I)^{-1} J tau_ext,leg, J = body Jacobian of the foot over its 6 leg joints.
+   * Computed on the real robot (encoders), expressed in the foot frame. Not filtered (no delay on the contact switch).
+   */
+  struct FootContact
+  {
+    std::string frame; // foot link
+    std::vector<std::string> legJoints; // actuated joints between the floating base and the foot
+    sva::ForceVecd wrench = sva::ForceVecd::Zero(); // ground -> foot, foot frame
+    double normalForce = 0.0; // >= 0
+  };
+  std::array<FootContact, 2> footContacts; // [left, right]
+
+  /**
+   * @brief Foot contacts in the QP (qp_contacts), switched from footContacts with a hysteresis.
+   *
+   * Dynamics: M qdd + C - tau_ext - sum J_c^T (F_c - F_hat_c) = tau. F_c is the total contact force (friction cones
+   * and CoP in the sole apply to it) and F_hat_c the contact force already in the observed tau_ext (footContacts).
+   * Only managed while the fixed contacts of the Initial state are disabled (activateContactConstraints(false)).
+   */
+  struct QPContacts
+  {
+    bool enabled = false;
+    std::array<std::string, 2> surfaces = {"LeftFootCenter", "RightFootCenter"}; // [left, right]
+    std::string envRobot = "ground";
+    std::string envSurface = "AllGround";
+    double friction = 0.7;
+    double addForce = 250.0; // [N] add the contact above this normal force
+    double removeForce = 80.0; // [N] remove it below this one
+    bool useOffset = true; // contact force offset F_hat_c (false: F_c is the change of the observed contact force)
+    // A contact is kept while its estimated wrench is in the contact wrench cone (fz > removeForce, CoP in the sole,
+    // |f_t| / fz < friction) and added when fz > addForce, CoP copMargin inside the sole, |f_t| / fz < frictionMargin *
+    // friction
+    double copMargin = 0.015; // [m]
+    double copKeepMargin = 0.002; // [m] (< copMargin)
+    double frictionMargin = 0.8;
+    std::array<Eigen::Vector2d, 2> copMin, copMax; // sole bounds in the surface frame
+    std::array<bool, 2> detected = {false, false}; // contact detected (hysteresis above), whether or not in the QP
+    std::array<bool, 2> active = {false, false}; // contact in the QP
+    std::array<sva::ForceVecd, 2> estimate = {sva::ForceVecd::Zero(), sva::ForceVecd::Zero()}; // surface frame
+    std::array<sva::ForceVecd, 2> offset = {sva::ForceVecd::Zero(), sva::ForceVecd::Zero()}; // surface frame
+    std::array<Eigen::Vector2d, 2> cop = {Eigen::Vector2d::Zero(), Eigen::Vector2d::Zero()}; // estimate, surface frame
+    std::array<double, 2> frictionRatio = {0.0, 0.0}; // estimate |f_t| / fz
+  } qpContacts;
+
+  /** @brief Whether the observed external torques tau_ext are in the dynamics constraint (M qdd + C - tau_ext = ...) */
+  bool compensateExtTorques() const noexcept
+  {
+    return compensateExtTorques_;
+  }
+  /** @brief Add/remove tau_ext from the dynamics constraint (re-creates the constraint if it changes) */
+  void setCompensateExtTorques(bool compensate);
+
+private:
+  void initializeFootContacts();
+  void initializeQPContacts();
+  /** @brief Update footContacts from the observed tau_ext of each leg */
+  void updateFootContacts();
+  /** @brief Add/remove the QP foot contacts and set their force offsets, before the solver runs */
+  void updateQPContacts();
+  void updateDynamicConstraints();
+  bool compensateExtTorques_ = true; // tau_ext in the dynamics constraint (compensate_ext_torques)
+  double contactPinvDamping_ = 1e-2; // damping lambda of the leg Jacobian inverse
 
 private:
   mc_rtc::Configuration config_;

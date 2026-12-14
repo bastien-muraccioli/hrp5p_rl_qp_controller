@@ -11,7 +11,7 @@ void HRP5pRLQPController_Torque::start(mc_control::fsm::Controller & ctl_)
   ctl.activateTorqueControl(true);
   ctl.activateContactConstraints(false);
   ctl.activateExternalTorqueComputation(true);
-  ctl.solver().addTask(ctl.torqueJointTask);
+  ctl.useTorqueJointTask(true);
   if(ctl.postureTask->inSolver()) ctl.solver().removeTask(ctl.postureTask);
   ctl.torqueJointTask->setPosTarget(ctl.q_zero);
   ctl.setHighPDGains(true); // Use high PD gains
@@ -26,7 +26,7 @@ bool HRP5pRLQPController_Torque::run(mc_control::fsm::Controller & ctl_)
 void HRP5pRLQPController_Torque::teardown(mc_control::fsm::Controller & ctl_)
 {
   auto & ctl = static_cast<HRP5pRLQPController &>(ctl_);
-  ctl.solver().removeTask(ctl.torqueJointTask);
+  // The torque task stays in the solver: the next state takes it out if it does not use it (useTorqueJointTask)
   ctl.activateExternalTorqueComputation(false);
 }
 

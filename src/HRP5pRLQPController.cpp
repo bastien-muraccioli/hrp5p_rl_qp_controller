@@ -4,13 +4,18 @@
 #include <mc_rtc/gui/Checkbox.h>
 #include <mc_rtc/gui/Force.h>
 #include <mc_rtc/gui/Input.h>
+#include <mc_rtc/gui/Label.h>
+#include <mc_rtc/gui/NumberInput.h>
 #include <mc_rtc/gui/NumberSlider.h>
 #include <mc_rtc/gui/Transform.h>
 
+#include <RBDyn/Jacobian.h>
 #include <RBDyn/MultiBodyConfig.h>
 #include <SpaceVecAlg/EigenTypedef.h>
 #include <Eigen/src/Core/Matrix.h>
+#include <algorithm>
 #include <cmath>
+#include <limits>
 #include <vector>
 
 #include <mc_joystick_plugin/joystick_inputs.h>
@@ -25,11 +30,8 @@ HRP5pRLQPController::HRP5pRLQPController(mc_rbdyn::RobotModulePtr rm, double dt,
 
   // Initialize Constraints
   // selfCollisionConstraint->setCollisionsDampers(solver(), {zeta_selfCollision_, lambda_selfCollision_});
-  solver().removeConstraintSet(dynamicsConstraint);
-  dynamicsConstraint = mc_rtc::unique_ptr<mc_solver::DynamicsConstraint>(new mc_solver::DynamicsConstraint(
-      robots(), 0, {diPercent_, dsPercent_, 0.0, zeta_jointLimit_, lambda_jointLimit_}, velPercent_, true, true,
-      false));
-  solver().addConstraintSet(dynamicsConstraint);
+  compensateExtTorques_ = config_("compensate_ext_torques", true);
+  updateDynamicConstraints();
 
   // Initialize Tasks
   torqueJointTask = std::make_shared<mc_tasks::TorqueJointTask>(solver(), robot().robotIndex(), 100.0, 1000);
@@ -39,6 +41,8 @@ HRP5pRLQPController::HRP5pRLQPController(mc_rbdyn::RobotModulePtr rm, double dt,
 
   initializeRobot();
   initializeRLPolicy();
+  initializeFootContacts();
+  initializeQPContacts();
 
   auto & robot = robots()[0];
   auto & real_robot = realRobot(robot.name());
@@ -128,7 +132,12 @@ bool HRP5pRLQPController::run()
       clearContacts();
     }
     contactModeChanged_ = false;
+    // The fixed foot contacts replace (or cleared) the QP foot contacts
+    qpContacts.active = {false, false};
   }
+
+  updateFootContacts();
+  updateQPContacts();
 
   bool run = manageModeSwitching();
   if(byPassQPControl()) // Run RL without taking the QP into account
@@ -436,6 +445,25 @@ void HRP5pRLQPController::addLog()
                        [this]() { return useRealRobotStateForRLObservation_; });
   logger().addLogEntry("HRP5pRLQPController_localVelocity", [this]() { return localVelocity_; });
   logger().addLogEntry("HRP5pRLQPController_velocityError", [this]() { return velocityError_; });
+
+  // Contact estimation from tau_ext and QP foot contacts
+  logger().addLogEntry("HRP5pRLQPController_compensateExtTorques", [this]() { return compensateExtTorques_; });
+  logger().addLogEntry("HRP5pRLQPController_stateFilter", [this]() { return openLoopRealFBlowPassFilterActive; });
+  logger().addLogEntry("HRP5pRLQPController_nyquistFraction", [this]() { return nyquistFraction_; });
+  const std::array<std::string, 2> sides = {"left", "right"};
+  for(size_t i = 0; i < footContacts.size(); ++i)
+  {
+    const auto prefix = "HRP5pRLQPController_contact_" + sides[i];
+    logger().addLogEntry(prefix + "_wrench", [this, i]() { return footContacts[i].wrench; });
+    logger().addLogEntry(prefix + "_normalForce", [this, i]() { return footContacts[i].normalForce; });
+    logger().addLogEntry(prefix + "_detected", [this, i]() { return qpContacts.detected[i]; });
+    const auto qpPrefix = "HRP5pRLQPController_qpContact_" + sides[i];
+    logger().addLogEntry(qpPrefix + "_active", [this, i]() { return qpContacts.active[i]; });
+    logger().addLogEntry(qpPrefix + "_offset", [this, i]() { return qpContacts.offset[i]; });
+    logger().addLogEntry(qpPrefix + "_estimate", [this, i]() { return qpContacts.estimate[i]; });
+    logger().addLogEntry(qpPrefix + "_cop", [this, i]() -> const Eigen::Vector2d & { return qpContacts.cop[i]; });
+    logger().addLogEntry(qpPrefix + "_frictionRatio", [this, i]() { return qpContacts.frictionRatio[i]; });
+  }
 }
 
 void HRP5pRLQPController::addGui()
@@ -511,6 +539,27 @@ void HRP5pRLQPController::addGui()
                     mc_rtc::gui::ArrayInput("Current Velocity Command", {"vx", "vy", "yaw_rate"}, currentVelCmd),
                     mc_rtc::gui::ArrayLabel("Local Velocity", {"vx", "vy", "yaw_rate"}, localVelocity_),
                     mc_rtc::gui::ArrayLabel("Velocity Error", {"vx", "vy", "yaw_rate"}, velocityError_));
+
+  gui()->addElement({"HRP5pRLQPController", "Contacts"},
+                    mc_rtc::gui::Label("Left normal force [N]", [this]() { return footContacts[0].normalForce; }),
+                    mc_rtc::gui::Label("Right normal force [N]", [this]() { return footContacts[1].normalForce; }),
+                    mc_rtc::gui::Checkbox(
+                        "QP contacts", [this]() { return qpContacts.enabled; },
+                        [this]() { qpContacts.enabled = !qpContacts.enabled; }),
+                    mc_rtc::gui::Checkbox(
+                        "QP contact force offset", [this]() { return qpContacts.useOffset; },
+                        [this]() { qpContacts.useOffset = !qpContacts.useOffset; }),
+                    mc_rtc::gui::Checkbox(
+                        "External torques in the dynamics (tau_ext)", [this]() { return compensateExtTorques_; },
+                        [this]() { setCompensateExtTorques(!compensateExtTorques_); }),
+                    mc_rtc::gui::Label("QP contacts [left, right]", [this]()
+                                       { return fmt::format("[{}, {}]", qpContacts.active[0], qpContacts.active[1]); }),
+                    mc_rtc::gui::NumberInput(
+                        "Add force [N]", [this]() { return qpContacts.addForce; },
+                        [this](double v) { qpContacts.addForce = std::max(v, qpContacts.removeForce + 1.0); }),
+                    mc_rtc::gui::NumberInput(
+                        "Remove force [N]", [this]() { return qpContacts.removeForce; },
+                        [this](double v) { qpContacts.removeForce = std::min(v, qpContacts.addForce - 1.0); }));
 
   auto & robot = realRobot(robots()[0].name());
   for(const auto & ft_sensor : robot.forceSensors())
@@ -634,6 +683,18 @@ void HRP5pRLQPController::configRL()
     {
       mc_rtc::log::error_and_throw("[HRP5pRLQPController] Joint '{}' was not properly mapped!", jointNames[i]);
     }
+  }
+}
+
+void HRP5pRLQPController::useTorqueJointTask(bool use)
+{
+  if(use && !torqueJointTask->inSolver())
+  {
+    solver().addTask(torqueJointTask);
+  }
+  else if(!use && torqueJointTask->inSolver())
+  {
+    solver().removeTask(torqueJointTask);
   }
 }
 
@@ -902,6 +963,242 @@ void HRP5pRLQPController::RLuseJoyStickInputs()
         default:
           break;
       }
+    }
+  }
+}
+
+void HRP5pRLQPController::updateDynamicConstraints()
+{
+  if(dynamicsConstraint)
+  {
+    solver().removeConstraintSet(dynamicsConstraint);
+  }
+  dynamicsConstraint = mc_rtc::unique_ptr<mc_solver::DynamicsConstraint>(new mc_solver::DynamicsConstraint(
+      robots(), 0, {diPercent_, dsPercent_, 0.0, zeta_jointLimit_, lambda_jointLimit_}, velPercent_,
+      compensateExtTorques_, true, false));
+  solver().addConstraintSet(dynamicsConstraint);
+}
+
+void HRP5pRLQPController::setCompensateExtTorques(bool compensate)
+{
+  if(compensate == compensateExtTorques_)
+  {
+    return;
+  }
+  compensateExtTorques_ = compensate;
+  updateDynamicConstraints();
+  mc_rtc::log::info("[HRP5pRLQPController] External torques (tau_ext) {} the dynamics constraint",
+                    compensate ? "added to" : "removed from");
+}
+
+void HRP5pRLQPController::initializeFootContacts()
+{
+  const mc_rtc::Configuration c =
+      config_.has("contact_estimation") ? config_("contact_estimation") : mc_rtc::Configuration{};
+  std::vector<std::string> frames = {"Lleg_Link5", "Rleg_Link5"};
+  if(c.has("frames"))
+  {
+    frames = c("frames").operator std::vector<std::string>();
+  }
+  if(frames.size() != 2)
+  {
+    mc_rtc::log::error_and_throw("[HRP5pRLQPController] contact_estimation: frames must hold [left, right]");
+  }
+  c("pinv_damping", contactPinvDamping_);
+
+  const auto & mb = robot().mb();
+  for(size_t i = 0; i < footContacts.size(); ++i)
+  {
+    auto & fc = footContacts[i];
+    fc = FootContact{};
+    fc.frame = frames[i];
+    if(!robot().hasFrame(fc.frame))
+    {
+      mc_rtc::log::error_and_throw("[HRP5pRLQPController] Foot frame {} not found in {}", fc.frame, robot().name());
+    }
+    // Actuated joints on the path from the floating base to the foot
+    rbd::Jacobian jac(mb, robot().frame(fc.frame).body());
+    for(int jIdx : jac.jointsPath())
+    {
+      if(mb.joint(jIdx).dof() == 1)
+      {
+        fc.legJoints.push_back(mb.joint(jIdx).name());
+      }
+    }
+    mc_rtc::log::info("[HRP5pRLQPController] Foot {}: {} leg joints", fc.frame, fc.legJoints.size());
+  }
+}
+
+void HRP5pRLQPController::updateFootContacts()
+{
+  // Real robot: in position control (RLPos) the control robot joints are the integrated QP output, not the encoders.
+  // The observer writes the same tau_ext to the control and real robots.
+  const auto & rob = realRobot(robots()[0].name());
+  const auto & tauExt = rob.externalTorques();
+  const auto & mb = rob.mb();
+  const auto & mbc = rob.mbc();
+
+  for(auto & fc : footContacts)
+  {
+    if(tauExt.size() != mb.nrDof())
+    {
+      fc.wrench = sva::ForceVecd::Zero();
+      fc.normalForce = 0.0;
+      continue;
+    }
+    const auto & frame = rob.frame(fc.frame);
+    // Body Jacobian (body frame) restricted to the leg joints: depends on the leg encoders only
+    rbd::Jacobian jac(mb, frame.body());
+    const Eigen::MatrixXd & Jb = jac.bodyJacobian(mb, mbc);
+    Eigen::MatrixXd J(6, static_cast<Eigen::Index>(fc.legJoints.size()));
+    Eigen::VectorXd tau(J.cols());
+    int col = 0;
+    Eigen::Index k = 0;
+    for(int jIdx : jac.jointsPath())
+    {
+      const int dof = mb.joint(jIdx).dof();
+      if(dof == 1)
+      {
+        J.col(k) = Jb.col(col);
+        tau(k) = tauExt(mb.jointPosInDof(jIdx));
+        ++k;
+      }
+      col += dof;
+    }
+    // tau_ext,leg = J^T f  ->  f = (J J^T + lambda^2 I)^{-1} J tau_ext,leg (body frame, body origin)
+    const double l2 = contactPinvDamping_ * contactPinvDamping_;
+    const Eigen::Matrix6d A = J * J.transpose() + l2 * Eigen::Matrix6d::Identity();
+    const Eigen::Vector6d f = A.ldlt().solve(J * tau);
+    // Express it in the foot frame (sole normal = frame z)
+    fc.wrench = frame.X_b_f().dualMul(sva::ForceVecd(f));
+    fc.normalForce = std::max(0.0, fc.wrench.force().z()); // no filtering: the contact switch must not be delayed
+  }
+}
+
+void HRP5pRLQPController::initializeQPContacts()
+{
+  auto & qc = qpContacts;
+  if(config_.has("qp_contacts"))
+  {
+    const auto c = config_("qp_contacts");
+    c("enabled", qc.enabled);
+    if(c.has("surfaces"))
+    {
+      const std::vector<std::string> surfaces = c("surfaces");
+      if(surfaces.size() != 2)
+      {
+        mc_rtc::log::error_and_throw("[HRP5pRLQPController] qp_contacts: surfaces must hold [left, right]");
+      }
+      qc.surfaces = {surfaces[0], surfaces[1]};
+    }
+    c("env_robot", qc.envRobot);
+    c("env_surface", qc.envSurface);
+    c("friction", qc.friction);
+    c("add_force", qc.addForce);
+    c("remove_force", qc.removeForce);
+    c("offset", qc.useOffset);
+    c("cop_margin", qc.copMargin);
+    c("cop_keep_margin", qc.copKeepMargin);
+    c("friction_margin", qc.frictionMargin);
+  }
+  if(qc.copKeepMargin >= qc.copMargin)
+  {
+    mc_rtc::log::error_and_throw("[HRP5pRLQPController] qp_contacts: cop_keep_margin ({}) must be < cop_margin ({})",
+                                 qc.copKeepMargin, qc.copMargin);
+  }
+  if(qc.addForce <= qc.removeForce)
+  {
+    mc_rtc::log::error_and_throw("[HRP5pRLQPController] qp_contacts: add_force ({}) must be > remove_force ({})",
+                                 qc.addForce, qc.removeForce);
+  }
+  for(size_t i = 0; i < qc.surfaces.size(); ++i)
+  {
+    const auto & name = qc.surfaces[i];
+    if(!robot().hasSurface(name))
+    {
+      mc_rtc::log::error_and_throw("[HRP5pRLQPController] qp_contacts: no surface {} in {}", name, robot().name());
+    }
+    if(robot().surface(name).bodyName() != robot().frame(footContacts[i].frame).body())
+    {
+      mc_rtc::log::error_and_throw("[HRP5pRLQPController] qp_contacts: surface {} is not on the foot body {}", name,
+                                   robot().frame(footContacts[i].frame).body());
+    }
+    // Sole bounds in the surface frame (CoP limits of the contact), from the surface points (body frame)
+    const sva::PTransformd X_s_b = robot().frame(name).X_b_f().inv();
+    qc.copMin[i] = Eigen::Vector2d::Constant(std::numeric_limits<double>::infinity());
+    qc.copMax[i] = -qc.copMin[i];
+    const mc_rbdyn::Surface & surface = robot().surface(name);
+    for(const auto & X_b_p : surface.points())
+    {
+      const Eigen::Vector2d p = (X_b_p * X_s_b).translation().head<2>();
+      qc.copMin[i] = qc.copMin[i].cwiseMin(p);
+      qc.copMax[i] = qc.copMax[i].cwiseMax(p);
+    }
+    mc_rtc::log::info("[HRP5pRLQPController] qp_contacts: {} sole x [{:.3f}, {:.3f}] y [{:.3f}, {:.3f}]", name,
+                      qc.copMin[i].x(), qc.copMax[i].x(), qc.copMin[i].y(), qc.copMax[i].y());
+  }
+  mc_rtc::log::info("[HRP5pRLQPController] QP foot contacts {} (add > {} N, remove < {} N, offset {})",
+                    qc.enabled ? "enabled" : "disabled", qc.addForce, qc.removeForce, qc.useOffset);
+}
+
+void HRP5pRLQPController::updateQPContacts()
+{
+  auto & qc = qpContacts;
+  // Contact wrench estimate in each surface frame (foot frame -> body frame -> surface frame)
+  for(size_t i = 0; i < qc.active.size(); ++i)
+  {
+    const sva::ForceVecd wBody = robot().frame(footContacts[i].frame).X_b_f().transMul(footContacts[i].wrench);
+    qc.estimate[i] = robot().frame(qc.surfaces[i]).X_b_f().dualMul(wBody);
+  }
+
+  // A flat sole contact is kept while the estimated wrench is in its contact wrench cone: normal force, CoP in the
+  // sole and friction. Outside of it the foot is rolling (heel/toe) or slipping and a fixed contact (zero
+  // acceleration, CoP in the sole) would fight the motion: the foot goes back to the model without QP contact.
+  bool changed = false;
+  for(size_t i = 0; i < qc.active.size(); ++i)
+  {
+    const auto & w = qc.estimate[i];
+    const double fz = w.force().z();
+    qc.cop[i] = fz > 1e-6 ? Eigen::Vector2d(-w.couple().y() / fz, w.couple().x() / fz) : Eigen::Vector2d::Zero();
+    qc.frictionRatio[i] = fz > 1e-6 ? w.force().head<2>().norm() / fz : std::numeric_limits<double>::infinity();
+    auto inSole = [&](double margin)
+    {
+      return qc.cop[i].x() > qc.copMin[i].x() + margin && qc.cop[i].x() < qc.copMax[i].x() - margin
+             && qc.cop[i].y() > qc.copMin[i].y() + margin && qc.cop[i].y() < qc.copMax[i].y() - margin;
+    };
+    const bool keep = fz > qc.removeForce && inSole(qc.copKeepMargin) && qc.frictionRatio[i] < qc.friction;
+    const bool add = fz > qc.addForce && inSole(qc.copMargin) && qc.frictionRatio[i] < qc.frictionMargin * qc.friction;
+    qc.detected[i] = qc.detected[i] ? keep : add;
+    // The fixed contacts of the Initial state (contactConstraintsAreEnabled_) own the foot contacts
+    const bool want = qc.enabled && !contactConstraintsAreEnabled_ && qc.detected[i];
+    if(want == qc.active[i])
+    {
+      continue;
+    }
+    if(want)
+    {
+      addContact({robot().name(), qc.envRobot, qc.surfaces[i], qc.envSurface, qc.friction});
+    }
+    else
+    {
+      removeContact({robot().name(), qc.envRobot, qc.surfaces[i], qc.envSurface});
+    }
+    qc.active[i] = want;
+    changed = true;
+  }
+  // Apply the contact changes now so that the offsets below reach the contacts solved in this iteration
+  if(changed)
+  {
+    updateContacts();
+  }
+
+  auto & dyn = dynamicsConstraint->dynamicFunction();
+  for(size_t i = 0; i < qc.active.size(); ++i)
+  {
+    qc.offset[i] = qc.active[i] && qc.useOffset ? qc.estimate[i] : sva::ForceVecd::Zero();
+    if(qc.active[i])
+    {
+      dyn.contactForceOffset(robot().frame(qc.surfaces[i]), qc.offset[i]);
     }
   }
 }

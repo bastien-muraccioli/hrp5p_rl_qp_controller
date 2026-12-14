@@ -16,6 +16,15 @@ StatesFiles:
 - "@MC_STATES_RUNTIME_INSTALL_PREFIX@/data"
 # If true, state factory will be more verbose
 VerboseStateFactory: false
+# QP constraint monitor (TVM): per constraint, logs QPConstraint_<name>_{active,violation,nActive,maxViolation} and
+# shows them in the GUI (Solver > Constraints monitor), to see which constraint is active/violated when the QP
+# fails or the tracking degrades.
+solver:
+  monitor_constraints:
+    log: true
+    gui: true
+    tolerance: 1.0e-6
+
 # Additional robots to load
 robots:
   ground:
@@ -68,14 +77,25 @@ ObserverPipelines:
     #   updateAcc: true
     - type: ExternalForcesObserver
       is_active: false
-      estimation_method: MomentumObserver # ForceSensorBased
+      estimation_method: ForceSensorBased # ForceSensorBased MomentumObserver
       torque_source_type: MotorTorqueMeasurement # MotorTorqueMeasurement CommandedTorque
       use_forces_from_ft_sensors: false
       residual_gain: 100.0
+      # F/T sensors excluded from the estimation (plug them back in from the GUI: Observers > ExternalForcesObserver >
+      # F/T sensors, or the datastore call EF_Estimator::setFTSensorEnabled(name, bool))
+      disabled_ft_sensors: [] # e.g. [LeftHandForceSensor, RightHandForceSensor]
 
+# Kinematic contact constraint (zero relative acceleration at the contacts), also used by the QP foot contacts of the
+# RL_HybridContacts / RL_ContactsOnly states (without it the contact forces would act as free actuators).
+# weight > 0: soft, a task of that weight (foot acceleration error, m/s^2 and rad/s^2) solved with the other tasks, so
+# that a contact detected from tau_ext but not followed by the policy (heel/toe roll, early liftoff) cannot make the QP
+# infeasible. Friction cones and CoP in the sole stay hard constraints. weight 0: hard constraint (previous behaviour).
+# Scale: with the TorqueJointTask weight 1000, 1e7 trades ~0.1 m/s^2 of foot acceleration for ~10 Nm of torque
+# deviation (g1_rl_qp_controller: 1e6 against a TorqueJointTask weight of 10).
 constraints:
   - type: contact
     contactType: acceleration
+    weight: 1.0e4
   - type: compoundJoint
 
 collisions:
@@ -83,7 +103,64 @@ collisions:
   useMinimal: true
 
 # Implement some additional text states
-states: {}
+states:
+  # RLPos (position control, real floating base) with QP foot contacts detected from tau_ext (soft contact constraint
+  # above), the contact force offset F_hat_c and the whole tau_ext in the dynamics:
+  #   M qdd + C - tau_ext - sum J_c^T (F_c - F_hat_c) = tau
+  RL_HybridContacts:
+    base: HRP5pRLQPController_RLContacts
+    qpContacts: true
+    qpContactOffset: true
+    compensateExtTorques: true
+  # Same with the QP foot contacts only, tau_ext removed from the dynamics: M qdd + C - sum J_c^T F_c = tau
+  # (the contact forces are the only external forces of the model, no offset).
+  RL_ContactsOnly:
+    base: HRP5pRLQPController_RLContacts
+    qpContacts: true
+    qpContactOffset: false
+    compensateExtTorques: false
+  # RLPos ablation (state filter, tau_ext cut-off): RLPos variants, every option is restored at teardown.
+  # Current RLPos: state low-pass filter
+  RLPos_Base:
+    base: HRP5pRLQPController_RLPos
+    stateFilter: true
+  # No filter: the QP integrates the rigid model only
+  RLPos_NoFilter:
+    base: HRP5pRLQPController_RLPos
+    stateFilter: false
+  # No state filter, tau_ext low-pass 30 Hz instead (tests the ~90 Hz command -> servo -> foot moment -> tau_ext loop)
+  RLPos_NoFilterTauExt:
+    base: HRP5pRLQPController_RLPos
+    stateFilter: false
+    extTorqueCutoff: 30.0
+  # Same with a 15 Hz tau_ext cut-off
+  RLPos_NoFilterTauExt15:
+    base: HRP5pRLQPController_RLPos
+    stateFilter: false
+    extTorqueCutoff: 15.0
+  # Integration time-step scaling sweep. The state "filter" writes back its output, so it is exactly the integration
+  #   alpha(k+1) = alpha(k) + a dt alphaD, q(k+1) = q(k) + a dt (alpha(k) + dt alphaD), a = 1 - exp(-2 pi fc dt)
+  # (checked on the logs, R^2 = 1): the open-loop model runs at a times its speed. a = 1 is NoFilter.
+  # State "filter" cut-off 15 Hz: integration time step scaled by a = 0.38 (Base: 30 Hz, a = 0.61)
+  RLPos_Filter15:
+    base: HRP5pRLQPController_RLPos
+    stateFilter: true
+    nyquistFraction: 0.15
+  # State "filter" cut-off 50 Hz: integration time step scaled by a = 0.79 (Base: 30 Hz, a = 0.61)
+  RLPos_Filter50:
+    base: HRP5pRLQPController_RLPos
+    stateFilter: true
+    nyquistFraction: 0.5
+  # State "filter" cut-off 70 Hz: integration time step scaled by a = 0.89 (Base: 30 Hz, a = 0.61)
+  RLPos_Filter70:
+    base: HRP5pRLQPController_RLPos
+    stateFilter: true
+    nyquistFraction: 0.7
+  # State "filter" cut-off 90 Hz: integration time step scaled by a = 0.94 (Base: 30 Hz, a = 0.61)
+  RLPos_Filter90:
+    base: HRP5pRLQPController_RLPos
+    stateFilter: true
+    nyquistFraction: 0.9
 # Transitions map
 transitions:
   - [HRP5pRLQPController_Initial, RL, HRP5pRLQPController_RL, Strict]
@@ -96,13 +173,88 @@ transitions:
   - [HRP5pRLQPController_TorquePos, OK, HRP5pRLQPController_Initial, Strict]
   - [HRP5pRLQPController_Initial, RLWithoutQP, HRP5pRLQPController_RLWithoutQP, Strict]
   - [HRP5pRLQPController_RLWithoutQP, OK, HRP5pRLQPController_Initial, Strict]
+  - [HRP5pRLQPController_Initial, HybridContacts, RL_HybridContacts, Strict]
+  - [RL_HybridContacts, OK, HRP5pRLQPController_Initial, Strict]
+  - [HRP5pRLQPController_Initial, ContactsOnly, RL_ContactsOnly, Strict]
+  - [RL_ContactsOnly, OK, HRP5pRLQPController_Initial, Strict]
+  # From a settled RLPos stance (the QP contacts are not added during the landing at start)
+  - [HRP5pRLQPController_RLPos, HybridContacts, RL_HybridContacts, Strict]
+  - [HRP5pRLQPController_RLPos, ContactsOnly, RL_ContactsOnly, Strict]
+  - [RL_HybridContacts, RLPos, HRP5pRLQPController_RLPos, Strict]
+  - [RL_ContactsOnly, RLPos, HRP5pRLQPController_RLPos, Strict]
+  # RLPos ablation: from Initial / RLPos (event = state name), back to RLPos (event RLPos) or Initial (OK)
+  - [HRP5pRLQPController_Initial, RLPos_Base, RLPos_Base, Strict]
+  - [HRP5pRLQPController_RLPos, RLPos_Base, RLPos_Base, Strict]
+  - [RLPos_Base, RLPos, HRP5pRLQPController_RLPos, Strict]
+  - [RLPos_Base, OK, HRP5pRLQPController_Initial, Strict]
+  - [HRP5pRLQPController_Initial, RLPos_NoFilter, RLPos_NoFilter, Strict]
+  - [HRP5pRLQPController_RLPos, RLPos_NoFilter, RLPos_NoFilter, Strict]
+  - [RLPos_NoFilter, RLPos, HRP5pRLQPController_RLPos, Strict]
+  - [RLPos_NoFilter, OK, HRP5pRLQPController_Initial, Strict]
+  - [HRP5pRLQPController_Initial, RLPos_Filter15, RLPos_Filter15, Strict]
+  - [HRP5pRLQPController_RLPos, RLPos_Filter15, RLPos_Filter15, Strict]
+  - [RLPos_Filter15, RLPos, HRP5pRLQPController_RLPos, Strict]
+  - [RLPos_Filter15, OK, HRP5pRLQPController_Initial, Strict]
+  - [HRP5pRLQPController_Initial, RLPos_Filter50, RLPos_Filter50, Strict]
+  - [HRP5pRLQPController_RLPos, RLPos_Filter50, RLPos_Filter50, Strict]
+  - [RLPos_Filter50, RLPos, HRP5pRLQPController_RLPos, Strict]
+  - [RLPos_Filter50, OK, HRP5pRLQPController_Initial, Strict]
+  - [HRP5pRLQPController_Initial, RLPos_Filter70, RLPos_Filter70, Strict]
+  - [HRP5pRLQPController_RLPos, RLPos_Filter70, RLPos_Filter70, Strict]
+  - [RLPos_Filter70, RLPos, HRP5pRLQPController_RLPos, Strict]
+  - [RLPos_Filter70, OK, HRP5pRLQPController_Initial, Strict]
+  - [HRP5pRLQPController_Initial, RLPos_Filter90, RLPos_Filter90, Strict]
+  - [HRP5pRLQPController_RLPos, RLPos_Filter90, RLPos_Filter90, Strict]
+  - [RLPos_Filter90, RLPos, HRP5pRLQPController_RLPos, Strict]
+  - [RLPos_Filter90, OK, HRP5pRLQPController_Initial, Strict]
+  - [HRP5pRLQPController_Initial, RLPos_NoFilterTauExt, RLPos_NoFilterTauExt, Strict]
+  - [HRP5pRLQPController_RLPos, RLPos_NoFilterTauExt, RLPos_NoFilterTauExt, Strict]
+  - [RLPos_NoFilterTauExt, RLPos, HRP5pRLQPController_RLPos, Strict]
+  - [RLPos_NoFilterTauExt, OK, HRP5pRLQPController_Initial, Strict]
+  - [HRP5pRLQPController_Initial, RLPos_NoFilterTauExt15, RLPos_NoFilterTauExt15, Strict]
+  - [HRP5pRLQPController_RLPos, RLPos_NoFilterTauExt15, RLPos_NoFilterTauExt15, Strict]
+  - [RLPos_NoFilterTauExt15, RLPos, HRP5pRLQPController_RLPos, Strict]
+  - [RLPos_NoFilterTauExt15, OK, HRP5pRLQPController_Initial, Strict]
 
 # Initial state
 # init: HRP5pRLQPController_Initial
 # init: HRP5pRLQPController_RLWithoutQP
-init: HRP5pRLQPController_RLPos
+init: HRP5pRLQPController_RLPos # then FSM > HybridContacts / ContactsOnly once standing
+# init: RL_ContactsOnly
+# init: RL_HybridContacts
 
 Plugins: [mc_joystick_plugin]
+
+# Per-foot contact wrench from the external joint torques of each leg (tau_ext,leg = J^T f, foot frame), used by the
+# QP foot contacts. On the 2026-12-05 RLPos walking log it matches the foot F/T sensors (fz correlation 0.997, ~13 N
+# bias; swing foot ~0 N, single support ~1000 N).
+contact_estimation:
+  frames: [Lleg_Link5, Rleg_Link5] # [left, right]
+  pinv_damping: 0.01
+
+# tau_ext in the dynamics constraint when no state overrides it (compensateExtTorques). Also toggled in the GUI
+# (HRP5pRLQPController > Contacts).
+compensate_ext_torques: true
+
+# Foot contacts in the QP (friction cones and CoP in the soles), added/removed from the normal force estimate above with
+# a hysteresis, only in the RL_HybridContacts / RL_ContactsOnly states (enabled per state). Thresholds from the
+# 2026-12-05 RLPos walking log (HRP5P ~100 kg, ~990 N): swing foot estimate within [-25, 105] N, loading 80 -> 300 N
+# in 20-40 ms; with these values a foot loaded above 400 N is detected 94-99% of the time, ~2 switches per step.
+qp_contacts:
+  enabled: false # set by the states, also toggled in the GUI
+  surfaces: [LeftFootCenter, RightFootCenter] # [left, right], same surfaces as the Initial state contacts
+  env_robot: ground
+  env_surface: AllGround
+  friction: 0.7 # same as the Initial state contacts (MuJoCo floor friction is 1); observed |f_t|/f_n < 0.15
+  # A contact is kept while its estimated wrench is in the contact wrench cone (normal force > remove_force, CoP in
+  # the sole, |f_t| / f_n < friction): when the foot rolls on the toe/heel or slips the fixed sole contact is removed.
+  # It is added when f_n > add_force, CoP cop_margin inside the sole and |f_t| / f_n < friction_margin * friction.
+  add_force: 250.0 # [N] (~25% of the weight)
+  remove_force: 80.0 # [N] (~8% of the weight)
+  cop_margin: 0.015 # [m] sole +-0.119 x +-0.069; stance CoP reaches |y| ~0.056-0.07 (estimate)
+  cop_keep_margin: 0.002 # [m]
+  friction_margin: 0.8
+  offset: true # F_hat_c; overridden per state (qpContactOffset)
 
 # RL policy configuration parameters
 policy_path: ["walk.onnx", "stand.onnx", "walk2.onnx", "gazelle2.onnx"]  # Path to the RL policy file(s)

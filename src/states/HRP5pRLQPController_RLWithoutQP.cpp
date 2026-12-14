@@ -7,6 +7,7 @@ void HRP5pRLQPController_RLWithoutQP::configure(const mc_rtc::Configuration & co
 void HRP5pRLQPController_RLWithoutQP::start(mc_control::fsm::Controller & ctl_)
 {
   auto & ctl = static_cast<HRP5pRLQPController &>(ctl_);
+  ctl.useTorqueJointTask(false);
   ctl.activateQPControl(false);
   ctl.activateTorqueControl(true);
   ctl.activateContactConstraints(false);

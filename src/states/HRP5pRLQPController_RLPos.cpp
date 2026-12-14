@@ -2,7 +2,12 @@
 
 #include "../HRP5pRLQPController.h"
 
-void HRP5pRLQPController_RLPos::configure(const mc_rtc::Configuration & config) {}
+void HRP5pRLQPController_RLPos::configure(const mc_rtc::Configuration & config)
+{
+  if(config.has("stateFilter")) stateFilter_ = static_cast<bool>(config("stateFilter"));
+  if(config.has("nyquistFraction")) nyquistFraction_ = static_cast<double>(config("nyquistFraction"));
+  if(config.has("extTorqueCutoff")) extTorqueCutoff_ = static_cast<double>(config("extTorqueCutoff"));
+}
 
 void HRP5pRLQPController_RLPos::start(mc_control::fsm::Controller & ctl_)
 {
@@ -12,11 +17,27 @@ void HRP5pRLQPController_RLPos::start(mc_control::fsm::Controller & ctl_)
   ctl.activateFloatingBaseReal(true);
   ctl.activateContactConstraints(false);
   ctl.activateExternalTorqueComputation(true);
-  ctl.solver().addTask(ctl.torqueJointTask);
+  ctl.useTorqueJointTask(true);
   // ctl.solver().addTask(ctl.torqueTask);
   if(ctl.postureTask->inSolver()) ctl.solver().removeTask(ctl.postureTask);
   ctl.setHighPDGains(false); // Use RL gains
   ctl.utilsClass.start_rl_state(ctl, "RL_State");
+
+  // Ablation options
+  prevStateFilter_ = ctl.stateFilter();
+  prevNyquistFraction_ = ctl.nyquistFraction();
+  const bool hasCutoff = ctl.datastore().has("EF_Estimator::getOutputCutoff");
+  if(hasCutoff) prevExtTorqueCutoff_ = ctl.datastore().call<double>("EF_Estimator::getOutputCutoff");
+  if(extTorqueCutoff_)
+  {
+    if(!hasCutoff) mc_rtc::log::error_and_throw("[{}] extTorqueCutoff needs the ExternalForcesObserver", name());
+    ctl.datastore().call<void, double>("EF_Estimator::setOutputCutoff", *extTorqueCutoff_);
+  }
+  if(stateFilter_) ctl.setStateFilter(*stateFilter_);
+  if(nyquistFraction_) ctl.setNyquistFraction(*nyquistFraction_);
+  mc_rtc::log::info("[{}] state filter {} (nyquist fraction {}), tau_ext cut-off {} Hz", name(), ctl.stateFilter(),
+                    ctl.nyquistFraction(),
+                    hasCutoff ? ctl.datastore().call<double>("EF_Estimator::getOutputCutoff") : 0.0);
 
   // Reset passivity observer/controller state, one per actuated joint
   // ctl.passivityState.assign(size_t(ctl.jointNames.size()), HRP5pRLQPController::JointPassivityState{});
@@ -100,10 +121,16 @@ void HRP5pRLQPController_RLPos::teardown(mc_control::fsm::Controller & ctl_)
 {
   auto & ctl = static_cast<HRP5pRLQPController &>(ctl_);
   // ctl.solver().removeTask(ctl.torqueTask);
-  ctl.solver().removeTask(ctl.torqueJointTask);
+  // The torque task stays in the solver: the next state takes it out if it does not use it (useTorqueJointTask)
   ctl.activateExternalTorqueComputation(false);
   ctl.activateFloatingBaseReal(false);
   ctl.activateContactConstraints(false);
+  ctl.setStateFilter(prevStateFilter_);
+  ctl.setNyquistFraction(prevNyquistFraction_);
+  if(extTorqueCutoff_ && ctl.datastore().has("EF_Estimator::setOutputCutoff"))
+  {
+    ctl.datastore().call<void, double>("EF_Estimator::setOutputCutoff", prevExtTorqueCutoff_);
+  }
 }
 
 EXPORT_SINGLE_STATE("HRP5pRLQPController_RLPos", HRP5pRLQPController_RLPos)
